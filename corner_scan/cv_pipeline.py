@@ -61,6 +61,24 @@ class CameraCalibration:
         pos = -R.T @ self.tvec.reshape(3)
         return pos
 
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize calibration parameters for CAD overlay verification & offline slicing."""
+        return {
+            "image_path": self.image_path,
+            "image_width": self.image_width,
+            "image_height": self.image_height,
+            "rig_size_mm": self.rig_spec.size_mm,
+            "primary_plane": self.primary_plane,
+            "primary_view": self.primary_view,
+            "K": self.K.tolist(),
+            "dist_coeffs": self.dist_coeffs.tolist(),
+            "rvec": self.rvec.reshape(3).tolist(),
+            "tvec": self.tvec.reshape(3).tolist(),
+            "rmse_px": self.rmse_px,
+            "rmse_mm": self.rmse_mm,
+            "self_calibrated": self.self_calibrated,
+        }
+
 
 def load_image_and_exif(path: str | Path) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Load BGR uint8 image (respecting EXIF orientation) and extract relevant EXIF tags."""
@@ -288,6 +306,75 @@ def solve_camera_pose(
         self_calibrated=self_calibrated,
         exif=exif,
     )
+
+
+def bundle_adjust_calibrations(calibs: Dict[str, CameraCalibration]) -> Dict[str, CameraCalibration]:
+    """Jointly refine shared camera intrinsics (f, k1) and per-view extrinsics across matching-resolution views."""
+    by_res: Dict[Tuple[int, int], List[str]] = {}
+    for label, cal in calibs.items():
+        by_res.setdefault((cal.image_width, cal.image_height), []).append(label)
+
+    for (w, h), labels in by_res.items():
+        if len(labels) < 2:
+            continue
+        valid_labels = [lb for lb in labels if len(calibs[lb].detected_markers) >= 3]
+        if len(valid_labels) < 2:
+            continue
+
+        cx, cy = w / 2.0, h / 2.0
+        f_init = float(np.median([calibs[lb].K[0, 0] for lb in valid_labels]))
+        k1_init = float(np.median([calibs[lb].dist_coeffs[0] for lb in valid_labels]))
+        max_dim = float(max(w, h))
+
+        view_data = []
+        pose_init = []
+        for lb in valid_labels:
+            cal = calibs[lb]
+            obj_pts = np.concatenate([dm.spec.corners_3d for dm in cal.detected_markers], axis=0)
+            img_pts = np.concatenate([dm.corners_img for dm in cal.detected_markers], axis=0)
+            view_data.append((lb, obj_pts, img_pts))
+            pose_init.extend(cal.rvec.ravel().tolist())
+            pose_init.extend(cal.tvec.ravel().tolist())
+
+        x0 = np.array([f_init, k1_init] + pose_init, dtype=np.float64)
+        lb_arr = np.array([0.5 * max_dim, -0.4] + [-np.inf] * len(pose_init), dtype=np.float64)
+        ub_arr = np.array([3.0 * max_dim, 0.4] + [np.inf] * len(pose_init), dtype=np.float64)
+
+        def _joint_residuals(params: np.ndarray) -> np.ndarray:
+            f_val, k1_val = params[0], params[1]
+            K_cur = np.array([[f_val, 0.0, cx], [0.0, f_val, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+            d_cur = np.array([k1_val, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+            res_parts = []
+            for idx, (_, obj_pts, img_pts) in enumerate(view_data):
+                off = 2 + idx * 6
+                rv = params[off : off + 3].reshape(3, 1)
+                tv = params[off + 3 : off + 6].reshape(3, 1)
+                proj, _ = cv2.projectPoints(obj_pts, rv, tv, K_cur, d_cur)
+                res_parts.append((proj.reshape(-1, 2) - img_pts).ravel())
+            return np.concatenate(res_parts)
+
+        res = least_squares(_joint_residuals, x0, bounds=(lb_arr, ub_arr), loss="huber", f_scale=2.0, max_nfev=60)
+        if res.success or res.cost < np.sum(_joint_residuals(x0) ** 2):
+            f_opt, k1_opt = float(res.x[0]), float(res.x[1])
+            K_opt = np.array([[f_opt, 0.0, cx], [0.0, f_opt, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+            d_opt = np.array([k1_opt, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+            for idx, (lb, obj_pts, img_pts) in enumerate(view_data):
+                off = 2 + idx * 6
+                rv = res.x[off : off + 3].reshape(3, 1)
+                tv = res.x[off + 3 : off + 6].reshape(3, 1)
+                cal = calibs[lb]
+                cal.K = K_opt.copy()
+                cal.dist_coeffs = d_opt.copy()
+                cal.rvec = rv
+                cal.tvec = tv
+                cal.self_calibrated = True
+                proj, _ = cv2.projectPoints(obj_pts, rv, tv, K_opt, d_opt)
+                cal.rmse_px = float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - img_pts) ** 2, axis=1))))
+                prim_dms = [dm for dm in cal.detected_markers if dm.spec.plane == cal.primary_plane]
+                cal.rmse_mm = _compute_plane_rmse_mm(
+                    prim_dms, K_opt, d_opt, rv, tv, cal.primary_plane, cal.homography_uv_to_img
+                )
+    return calibs
 
 
 def _compute_plane_rmse_mm(

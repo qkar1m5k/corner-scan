@@ -15,6 +15,7 @@ from corner_scan.mcp_server import (
     measure_photo_points,
     rectify_view_at_plane,
     scan_object_views,
+    verify_cad_overlay,
 )
 from corner_scan.rig_generator import marker_black_cell_quads_panel
 from corner_scan.rig_spec import PlaneName, build_rig_spec, plane_uv_to_3d
@@ -233,6 +234,13 @@ def run_tests() -> None:
     true_diag = float(np.hypot(64.0, 48.0))
     print(f"Diagonal distance at Z=32mm: measured={d_diag:.2f} mm, true={true_diag:.2f} mm")
     assert abs(d_diag - true_diag) < 0.8
+
+    # 6. Verify CAD-to-Photo overlay against Visual Hull STL + primitives + auto_slices
+    assert Path(res["calibrations_json"]).exists()
+    ver_res = json.loads(verify_cad_overlay(scan_dir=str(scan_out), stl_path=str(stl_path)))
+    print("CAD Overlay IoU:", ver_res["mean_silhouette_iou"], "EdgeErr mm:", ver_res["mean_edge_error_mm"])
+    assert ver_res["mean_silhouette_iou"] is not None and ver_res["mean_silhouette_iou"] > 0.85
+    assert Path(ver_res["cad_overlay_sheet_png"]).exists()
 
     print("ALL END-TO-END METROLOGY TESTS PASSED!")
 

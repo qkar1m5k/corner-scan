@@ -37,6 +37,7 @@ class ViewFeatures:
     simplified_contours_mm: List[List[Tuple[float, float]]]
     holes_mm: List[DetectedCircle]
     mask: np.ndarray                     # (H, W) uint8 0/255 foreground mask in ortho coords
+    primitives: Dict[str, Any] = None    # fitted CAD primitives (symmetry, corner radius, slopes, steps)
 
 
 def build_marker_exclusion_mask(
@@ -274,6 +275,135 @@ def _px_to_mm_pts(pts_px: np.ndarray, S: float, px_per_mm: float, margin_mm: flo
     return [(round(float(x), 3), round(float(y), 3)) for x, y in zip(u, v)]
 
 
+def _refine_contour_subpixel(cnt_px: np.ndarray, grad_mag: np.ndarray) -> np.ndarray:
+    """Refine integer contour vertices along their local outward normal using sub-pixel gradient peaks."""
+    pts = cnt_px.reshape(-1, 2).astype(np.float64)
+    n = len(pts)
+    if n < 5:
+        return pts
+    h, w = grad_mag.shape[:2]
+    prev_pts = np.roll(pts, 1, axis=0)
+    next_pts = np.roll(pts, -1, axis=0)
+    tang = next_pts - prev_pts
+    t_len = np.hypot(tang[:, 0], tang[:, 1]) + 1e-6
+    normals = np.column_stack([-tang[:, 1] / t_len, tang[:, 0] / t_len])
+
+    offsets = np.array([-1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5], dtype=np.float64)
+    refined = pts.copy()
+    for i in range(n):
+        sx = np.clip(pts[i, 0] + offsets * normals[i, 0], 0.0, w - 1.001)
+        sy = np.clip(pts[i, 1] + offsets * normals[i, 1], 0.0, h - 1.001)
+        x0 = np.floor(sx).astype(int)
+        y0 = np.floor(sy).astype(int)
+        fx = sx - x0
+        fy = sy - y0
+        vals = (
+            (1 - fx) * (1 - fy) * grad_mag[y0, x0]
+            + fx * (1 - fy) * grad_mag[y0, x0 + 1]
+            + (1 - fx) * fy * grad_mag[y0 + 1, x0]
+            + fx * fy * grad_mag[y0 + 1, x0 + 1]
+        )
+        k = int(np.argmax(vals))
+        if vals[k] < 18.0:
+            continue
+        delta = offsets[k]
+        if 0 < k < len(offsets) - 1:
+            v_l, v_c, v_r = vals[k - 1], vals[k], vals[k + 1]
+            denom = 2.0 * (v_l - 2.0 * v_c + v_r)
+            if abs(denom) > 1e-6:
+                sub = 0.5 * (v_l - v_r) / denom
+                delta += float(np.clip(sub, -0.5, 0.5)) * 0.5
+        refined[i] = pts[i] + float(np.clip(delta, -1.2, 1.2)) * normals[i]
+    return refined
+
+
+def _extract_cad_primitives(
+    mask: np.ndarray,
+    simplified_contours_mm: List[List[Tuple[float, float]]],
+    bbox_mm: Dict[str, float],
+    S: float,
+    px_per_mm: float,
+    margin_mm: float,
+) -> Dict[str, Any]:
+    """Fit engineering primitives (corner fillet radius, sloped segments, symmetry, step heights)."""
+    if bbox_mm["width_mm"] <= 0 or bbox_mm["height_mm"] <= 0 or not simplified_contours_mm:
+        return {}
+
+    # 1. Mirror symmetry across bbox center along U and V
+    x0 = max(0, int(round((bbox_mm["u_min_mm"] + margin_mm) * px_per_mm)))
+    x1 = min(mask.shape[1], int(round((bbox_mm["u_max_mm"] + margin_mm) * px_per_mm)))
+    y0 = max(0, int(round(((S + margin_mm) - bbox_mm["v_max_mm"]) * px_per_mm)))
+    y1 = min(mask.shape[0], int(round(((S + margin_mm) - bbox_mm["v_min_mm"]) * px_per_mm)))
+    u_sym_iou = 0.0
+    v_sym_iou = 0.0
+    if x1 > x0 + 4 and y1 > y0 + 4:
+        roi = mask[y0:y1, x0:x1] > 0
+        flip_u = np.fliplr(roi)
+        flip_v = np.flipud(roi)
+        u_sym_iou = float(np.count_nonzero(roi & flip_u) / max(1, np.count_nonzero(roi | flip_u)))
+        v_sym_iou = float(np.count_nonzero(roi & flip_v) / max(1, np.count_nonzero(roi | flip_v)))
+
+    # 2. Corner fillet radius from primary contour distance to 4 bbox corners
+    main_poly = max(simplified_contours_mm, key=len)
+    poly_arr = np.asarray(main_poly, dtype=np.float64)
+    corners = [
+        (bbox_mm["u_min_mm"], bbox_mm["v_min_mm"]),
+        (bbox_mm["u_max_mm"], bbox_mm["v_min_mm"]),
+        (bbox_mm["u_max_mm"], bbox_mm["v_max_mm"]),
+        (bbox_mm["u_min_mm"], bbox_mm["v_max_mm"]),
+    ]
+    r_ests = []
+    for cu, cv_pt in corners:
+        d_min = float(np.min(np.hypot(poly_arr[:, 0] - cu, poly_arr[:, 1] - cv_pt)))
+        if 0.2 <= d_min <= min(bbox_mm["width_mm"], bbox_mm["height_mm"]) * 0.25:
+            r_ests.append(d_min / (math.sqrt(2.0) - 1.0))
+
+    # 3. Sloped / chamfered segments (>= 2.5 mm, > 4 deg off orthogonal)
+    slopes = []
+    for i in range(len(poly_arr)):
+        p0 = poly_arr[i]
+        p1 = poly_arr[(i + 1) % len(poly_arr)]
+        du, dv = float(p1[0] - p0[0]), float(p1[1] - p0[1])
+        length = math.hypot(du, dv)
+        if length < 2.5:
+            continue
+        ang = abs(math.degrees(math.atan2(dv, du))) % 90.0
+        if 4.0 <= ang <= 86.0:
+            slopes.append({
+                "start_mm": [round(float(p0[0]), 2), round(float(p0[1]), 2)],
+                "end_mm": [round(float(p1[0]), 2), round(float(p1[1]), 2)],
+                "length_mm": round(length, 2),
+                "angle_from_horizontal_deg": round(abs(math.degrees(math.atan2(dv, du))), 1),
+            })
+
+    # 4. Horizontal step shelves along V (width transition peaks for auto-slicing)
+    step_vs: List[float] = []
+    if x1 > x0 + 4 and y1 > y0 + 12:
+        row_widths_mm = np.sum(mask[y0:y1, x0:x1] > 0, axis=1).astype(np.float64) / px_per_mm
+        # Smooth slightly and detect sharp width drops (> 1.5 mm change over 1 mm vertical)
+        win = max(3, int(round(px_per_mm * 0.8)))
+        if len(row_widths_mm) > win * 2:
+            diffs = np.abs(row_widths_mm[win:] - row_widths_mm[:-win])
+            for r_idx in range(1, len(diffs) - 1):
+                if diffs[r_idx] > 1.5 and diffs[r_idx] >= diffs[r_idx - 1] and diffs[r_idx] >= diffs[r_idx + 1]:
+                    v_mm = (S + margin_mm) - (y0 + r_idx + win * 0.5) / px_per_mm
+                    if bbox_mm["v_min_mm"] + 2.0 < v_mm < bbox_mm["v_max_mm"] - 2.0:
+                        if not any(abs(v_mm - prev) < 3.0 for prev in step_vs):
+                            step_vs.append(round(float(v_mm), 1))
+
+    return {
+        "u_center_mm": round(0.5 * (bbox_mm["u_min_mm"] + bbox_mm["u_max_mm"]), 2),
+        "v_center_mm": round(0.5 * (bbox_mm["v_min_mm"] + bbox_mm["v_max_mm"]), 2),
+        "u_symmetry_iou": round(u_sym_iou, 3),
+        "v_symmetry_iou": round(v_sym_iou, 3),
+        "u_symmetric": u_sym_iou >= 0.90,
+        "v_symmetric": v_sym_iou >= 0.90,
+        "estimated_corner_radius_mm": round(float(np.median(r_ests)), 2) if r_ests else None,
+        "sloped_segments": slopes[:10],
+        "step_levels_v_mm": sorted(step_vs),
+    }
+
+
 def extract_view_features(
     rectified_bgr: np.ndarray,
     mask: np.ndarray,
@@ -284,8 +414,13 @@ def extract_view_features(
     px_per_mm: float,
     margin_mm: float = 0.0,
 ) -> ViewFeatures:
-    """Extract millimeter contours, bounding box, and circular holes from segmented ortho mask."""
+    """Extract sub-pixel millimeter contours, bounding box, circular holes, and CAD primitives."""
     S = spec.size_mm
+    gray_full = cv2.cvtColor(rectified_bgr, cv2.COLOR_BGR2GRAY)
+    gx_full = cv2.Sobel(gray_full, cv2.CV_64F, 1, 0, ksize=3)
+    gy_full = cv2.Sobel(gray_full, cv2.CV_64F, 0, 1, ksize=3)
+    grad_mag = np.hypot(gx_full, gy_full)
+
     contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
 
     outer_dense: List[List[Tuple[float, float]]] = []
@@ -308,8 +443,8 @@ def extract_view_features(
                     continue
                 eps_dense = max(0.5, 0.1 * px_per_mm)
                 eps_simp = max(1.0, 0.25 * px_per_mm)
-                c_dense = cv2.approxPolyDP(cnt, eps_dense, True)
-                c_simp = cv2.approxPolyDP(cnt, eps_simp, True)
+                c_dense = _refine_contour_subpixel(cv2.approxPolyDP(cnt, eps_dense, True), grad_mag)
+                c_simp = _refine_contour_subpixel(cv2.approxPolyDP(cnt, eps_simp, True), grad_mag)
                 pts_d = _px_to_mm_pts(c_dense, S, px_per_mm, margin_mm)
                 pts_s = _px_to_mm_pts(c_simp, S, px_per_mm, margin_mm)
                 outer_dense.append(pts_d)
@@ -378,7 +513,7 @@ def extract_view_features(
                     continue
                 # Verify radial edge gradient consistency along circumference (+/-1 px tolerance for blur/rounding)
                 best_align = np.zeros(len(thetas), dtype=np.float64)
-                for dr in (-1, 0, 1):
+                for dr in (-2, -1, 0, 1, 2):
                     rr = max(2, r + dr)
                     px_ring = np.clip(np.round(cx + rr * cos_t).astype(int), 0, mask.shape[1] - 1)
                     py_ring = np.clip(np.round(cy + rr * sin_t).astype(int), 0, mask.shape[0] - 1)
@@ -419,6 +554,8 @@ def extract_view_features(
         "height_mm": round(max(0.0, v_max - v_min), 2),
     }
 
+    primitives = _extract_cad_primitives(mask, outer_simp, bbox, S, px_per_mm, margin_mm)
+
     return ViewFeatures(
         plane=plane,
         view=view,
@@ -430,6 +567,7 @@ def extract_view_features(
         simplified_contours_mm=outer_simp,
         holes_mm=holes,
         mask=mask,
+        primitives=primitives,
     )
 
 

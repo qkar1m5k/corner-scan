@@ -13,6 +13,7 @@ from .cv_pipeline import load_image_and_exif, rectify_plane, solve_camera_pose
 from .geometry import extract_view_features, render_annotated_ortho, segment_object
 from .rig_generator import generate_all_rigs
 from .scanner import scan_object
+from .verify_cad import verify_cad_against_scan
 from .web_ui import launch_gui
 
 
@@ -124,6 +125,12 @@ def main() -> None:
         help="Client config to update (or 'print' to print JSON snippet)",
     )
 
+    # 7. verify-cad
+    p_ver = sub.add_parser("verify-cad", help="Project an exported CAD .stl back onto original scan photos")
+    p_ver.add_argument("--scan-dir", required=True, help="Directory from `corner-scan scan` (has scan_calibrations.json)")
+    p_ver.add_argument("--stl", required=True, help="CAD STL file path in mm")
+    p_ver.add_argument("--out", default=None, help="Output directory for overlay PNGs")
+
     args = parser.parse_args()
 
     if args.cmd == "generate-rigs":
@@ -194,6 +201,9 @@ def main() -> None:
         _install_skill(args.target)
     elif args.cmd == "install-mcp":
         _install_mcp(args.client)
+    elif args.cmd == "verify-cad":
+        res = verify_cad_against_scan(scan_dir=args.scan_dir, stl_path=args.stl, output_dir=args.out)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -34,14 +34,15 @@ Auto-detected `DICT_4X4_250` marker ID tiers:
    - Pass `top_photo`, `front_photo`, `side_photo` (plus optional `bottom_photo`, `back_photo`, `left_photo`, `empty_*_photo`) and `output_dir`.
    - Use `px_per_mm=10.0` (`1 px = 0.100 mm`) for normal objects, or `px_per_mm=20.0` (`1 px = 0.050 mm`) for small objects (`< 50 mm`).
 2. **Inspect visuals & JSON:**
-   - Read `measurements.json` (`reprojection_rmse_mm`, `backing_plane_3d_bbox_mm`, `estimated_3d_bbox_mm`, `views.*.holes`).
-   - Open `blueprint_zoom_sheet.png` (or `blueprint_sheet.png`) to inspect the full uncropped silhouette and base dimensions.
+   - Read `measurements.json` (`reprojection_rmse_mm`, `backing_plane_3d_bbox_mm`, `estimated_3d_bbox_mm`, `views.*.primitives`, `views.*.holes`, `auto_slices`).
+   - Open `blueprint_zoom_sheet.png` (and `blueprint_slices_sheet.png` if generated!) to inspect the uncropped silhouette, step shelves, symmetry, corner radii, and sloped angles.
 3. **Eliminate parallax on stepped/elevated planes (`rectify_view_at_plane`):**
    - `offset = 0` (`backing_bbox`) is exact only for features touching `Z=0`, `Y=0`, or `X=0`.
-   - For bosses, pockets, shelves, ears, or stepped tops above the backing wall, **always slice at the feature's true depth/height** (e.g., `rectify_view_at_plane(top_photo, out_dir, offset_mm=15.0, plane="XY")`, or mid-plane `offset_mm=W/2` for `XZ`/`YZ` symmetric features!).
-   - Inspect the generated `slice_*_annotated.png` grid (`0, 10, 20... mm`) before writing CAD code.
+   - `auto_slices` automatically slices detected `Z` steps and `X/Y` mid-planes; call `rectify_view_at_plane` for any additional custom ledge height/depth.
 4. **Point-to-point measurements (`measure_photo_points`):**
    - Convert raw camera pixel coordinates `[x, y]` to exact 3D `(X, Y, Z)` mm on any `offset_mm` plane.
+5. **Closed-loop CAD verification (`verify_cad_overlay`):**
+   - After exporting `.stl` from SolidCraft or KOMPAS-3D, call `verify_cad_overlay(scan_dir, stl_path)` and inspect `cad_overlay_sheet.png` + `mean_silhouette_iou` / `mean_edge_error_mm` to catch and fix any angle, taper, or feature misalignment directly against the real photos!
 
 ---
 

@@ -12,6 +12,7 @@ import numpy as np
 
 from .cv_pipeline import (
     CameraCalibration,
+    bundle_adjust_calibrations,
     load_image_and_exif,
     rectify_plane,
     solve_camera_pose,
@@ -148,24 +149,34 @@ def scan_object(
     }
 
     calibrations: Dict[str, CameraCalibration] = {}
+    loaded_bgrs: Dict[str, np.ndarray] = {}
     rectified_imgs: Dict[str, np.ndarray] = {}
     view_features: Dict[str, ViewFeatures] = {}
     view_reports: Dict[str, Any] = {}
     annotated_for_sheet: List[Tuple[str, np.ndarray]] = []
     cam_masks_for_hull: List[Tuple[CameraCalibration, np.ndarray]] = []
 
+    # 1. Solve initial 3D pose per view, then jointly refine shared intrinsics via Bundle Adjustment
     for label, img_path in views.items():
         if not img_path:
             continue
         bgr, _ = load_image_and_exif(img_path)
+        loaded_bgrs[label] = bgr
         expected = primary_role_map.get(label.lower())
-        calib = solve_camera_pose(
+        calibrations[label] = solve_camera_pose(
             img_path,
             bgr,
             expected_view=expected,
             rig_size_mm=rig_size_mm,
         )
-        calibrations[label] = calib
+
+    bundle_adjust_calibrations(calibrations)
+
+    # 2. Rectify, segment, and extract sub-pixel contours + CAD primitives
+    for label, calib in calibrations.items():
+        bgr = loaded_bgrs[label]
+        img_path = views[label]
+        expected = primary_role_map.get(label.lower())
 
         # Optional empty reference image
         empty_rect = None
@@ -239,6 +250,7 @@ def scan_object(
                 "image_size_px": [rect_meta["width_px"], rect_meta["height_px"]],
             },
             "bbox_on_backing_plane_mm": feat.bbox_mm,
+            "primitives": feat.primitives or {},
             "holes": [
                 {"u_mm": h.u_mm, "v_mm": h.v_mm, "diameter_mm": h.diameter_mm, "circularity": h.circularity}
                 for h in feat.holes_mm
@@ -357,6 +369,101 @@ def scan_object(
 
     sheet_path = _build_blueprint_sheet(annotated_for_sheet, out_dir / "blueprint_sheet.png")
 
+    # Auto Multi-Slice Stack: detect Z step shelves + mid-planes and generate parallax-free cross-section slices
+    auto_slices: List[Dict[str, Any]] = []
+    slice_imgs_for_sheet: List[Tuple[str, np.ndarray]] = []
+    max_obj_span = max(final_bbox["size_x_mm"], final_bbox["size_y_mm"], final_bbox["size_z_mm"])
+    if max_obj_span >= 4.0:
+        slice_targets: List[Tuple[str, float]] = []
+        # Gather step Z heights from front/side primitives + Z midpoint
+        z_candidates: List[float] = []
+        for l_step in ("front", "side"):
+            if l_step in view_features and view_features[l_step].primitives:
+                z_candidates.extend(view_features[l_step].primitives.get("step_levels_v_mm", []))
+        if backing_z := max(0.0, coarse_z[1] - coarse_z[0]):
+            if backing_z >= 6.0:
+                z_candidates.append(round(backing_z * 0.5, 1))
+        # Deduplicate Z slices within 2.5 mm and keep up to 2 on top
+        chosen_z: List[float] = []
+        for z_val in sorted(z_candidates):
+            if 2.0 < z_val < S_ref - 5.0 and not any(abs(z_val - pz) < 2.5 for pz in chosen_z):
+                chosen_z.append(z_val)
+                if len(chosen_z) >= 2:
+                    break
+        if "top" in calibrations:
+            for zv in chosen_z:
+                slice_targets.append(("top", zv))
+        if "front" in calibrations and (coarse_y[1] - coarse_y[0]) >= 4.0:
+            slice_targets.append(("front", round(0.5 * (coarse_y[0] + coarse_y[1]), 1)))
+        if "side" in calibrations and (coarse_x[1] - coarse_x[0]) >= 4.0:
+            slice_targets.append(("side", round(0.5 * (coarse_x[0] + coarse_x[1]), 1)))
+
+        crop_span_mm = min(S_ref + 2 * margin_mm, max(35.0, max_obj_span + 14.0 + margin_mm))
+        crop_px = int(round(crop_span_mm * px_per_mm))
+        for s_label, s_off in slice_targets:
+            s_cal = calibrations[s_label]
+            s_plane = s_cal.primary_plane
+            s_rect, _ = rectify_plane(
+                loaded_bgrs[s_label], s_cal, plane=s_plane, offset_mm=s_off, px_per_mm=px_per_mm, margin_mm=margin_mm
+            )
+            s_mask = segment_object(
+                s_rect, s_cal.rig_spec, s_plane, px_per_mm=px_per_mm, margin_mm=margin_mm, calib=s_cal, offset_mm=s_off
+            )
+            s_feat = extract_view_features(
+                s_rect, s_mask, s_cal.rig_spec, s_plane, f"{s_label}@{s_off:.1f}", s_off, px_per_mm, margin_mm=margin_mm
+            )
+            s_ann = render_annotated_ortho(s_rect, s_feat, margin_mm=margin_mm)
+            s_tag = f"auto_slice_{s_label}_{s_off:.1f}".replace(".", "_")
+            s_path = out_dir / f"{s_tag}.png"
+            cv2.imwrite(str(s_path), s_ann)
+
+            # Prepare zoomed cell for blueprint_slices_sheet if object is small
+            if max_obj_span < 0.65 * S_ref:
+                bar_h = 34
+                body = s_ann[bar_h:, :]
+                bh, bw = body.shape[:2]
+                y0_c = max(0, bh - crop_px)
+                x1_c = min(bw, crop_px)
+                cropped_body = body[y0_c:bh, 0:x1_c]
+                cell = np.zeros((cropped_body.shape[0] + bar_h, cropped_body.shape[1], 3), dtype=np.uint8)
+                cell[:bar_h, :] = (28, 32, 38)
+                cell[bar_h:, :] = cropped_body
+                cv2.putText(
+                    cell,
+                    f"{s_label.upper()} SLICE @{s_off:.1f}mm ({s_plane})",
+                    (8, 22),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.48,
+                    (240, 245, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+                slice_imgs_for_sheet.append((s_tag, cell))
+            else:
+                slice_imgs_for_sheet.append((s_tag, s_ann))
+
+            auto_slices.append({
+                "view": s_label,
+                "plane": s_plane,
+                "offset_mm": s_off,
+                "bbox_mm": s_feat.bbox_mm,
+                "primitives": s_feat.primitives or {},
+                "annotated_png": str(s_path),
+            })
+
+    slices_sheet_path = (
+        _build_blueprint_sheet(slice_imgs_for_sheet, out_dir / "blueprint_slices_sheet.png")
+        if slice_imgs_for_sheet
+        else None
+    )
+
+    # Save calibrations for offline CAD-to-Photo verification
+    calibs_path = out_dir / "scan_calibrations.json"
+    calibs_path.write_text(
+        json.dumps({k: c.to_dict() for k, c in calibrations.items()}, indent=2),
+        encoding="utf-8",
+    )
+
     # Build zoomed blueprint around the object if it occupies < 65% of rig width
     zoom_sheet_path: Optional[Path] = None
     max_obj_span = max(
@@ -413,6 +520,9 @@ def scan_object(
         "visual_hull": hull_result,
         "blueprint_sheet_png": str(sheet_path),
         "blueprint_zoom_sheet_png": str(zoom_sheet_path) if zoom_sheet_path else None,
+        "blueprint_slices_sheet_png": str(slices_sheet_path) if slices_sheet_path else None,
+        "auto_slices": auto_slices,
+        "calibrations_json": str(calibs_path),
         "views": view_reports,
     }
 

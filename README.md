@@ -14,9 +14,11 @@ Manual reverse-engineering with calipers is slow and error-prone on curves, cham
 
 CornerScan solves scale, distortion, and coordinate alignment in hardware + math:
 1. **Rigid 3-Plane Reference `(0, 0, 0)`**: Three mutually perpendicular planes (`XY` floor, `XZ` back wall, `YZ` side wall) carry `DICT_4X4_250` ArUco markers in disjoint ID ranges (`S120`, `M200`, `L300`).
-2. **Automatic 3D Self-Calibration**: When markers from `≥ 2` walls appear in a frame, CornerScan solves 3D PnP and refines effective focal length + radial distortion (`k1`) per photo — no phone camera database or fixed tripod required.
-3. **Zero-Parallax Planar Slicing**: Instead of measuring elevated bosses/ledges on the `Z = 0` plane (where perspective inflates closer features), CornerScan re-projects camera rays onto **any user-specified height/depth `offset_mm`** (`Z = 15 mm`, `Y = 11.3 mm`, etc.).
-4. **AI-Native CAD Handoff**: Exposes an **MCP server (`cornerScan`)** and **AI Skill (`cornerscan`)** so agents inspect exact millimeter grids, extract contours/holes, and build parametric CAD solids directly.
+2. **Multi-View Bundle Adjustment**: Jointly optimizes shared smartphone intrinsics `(f, k1)` and per-view 3D poses across all photos simultaneously — even when one view sees fewer side-wall markers.
+3. **Sub-Pixel Contours & CAD Primitive Fitting**: Refines silhouettes along image gradient normals and automatically extracts corner fillet radii, symmetry IoU, sloped segment angles, and `Z` step shelves.
+4. **Auto Multi-Slice & Zero-Parallax Slicing**: Automatically detects height/depth steps (`Z = 16.2 mm`, mid-planes) and re-projects camera rays onto any `offset_mm` slice plane.
+5. **CAD-to-Photo Overlay Verification Loop (`verify-cad`)**: Projects any exported CAD `.stl` back onto all 3 original smartphone photos to measure exact 2D Silhouette IoU & millimeter edge error.
+6. **AI-Native CAD Handoff**: Exposes an **MCP server (`cornerScan`)** and **AI Skill (`cornerscan`)** for SolidCraft, KOMPAS-3D (`kompasVibe`), CadQuery, and OpenSCAD.
 
 ---
 
@@ -35,10 +37,14 @@ We printed the `S120` (`120×120×120 mm`) paper corner on A4, placed a pink 3D-
 
 Slicing directly at the keycap rim (`Z = 15 mm`) and mid-planes (`Y = 11.3 mm`, `X = 11.3 mm`) eliminates perspective foreshortening and reveals exact coordinates of the pocket walls, dome taper angles, ears, and rear tail directly on the `10 mm` grid.
 
-### 3. Parametric CAD Reconstruction (SolidCraft MCP)
+### 3. Parametric CAD Reconstruction & Closed-Loop Photo Overlay (SolidCraft MCP)
 ![SolidCraft CAD Reconstruction](docs/images/demo_solidcraft_cad.png)
 
-Using the sliced millimeter coordinates, an AI agent built the parametric `22.6 × 22.8 × 24.25 mm` CAD model (`57` faces, `0` errors, watertight `.sc` / `.step` / `.stl`) directly inside SolidCraft via MCP.
+Using the sliced millimeter coordinates, an AI agent built the parametric `24.2 × 24.4 × 25.85 mm` CAD model (`keycap_solidcraft.sc` / `.step` / `.stl`) directly inside SolidCraft via MCP, then projected it back onto the real photos with `corner-scan verify-cad`:
+
+![CAD-to-Photo Overlay Verification](docs/images/demo_cad_overlay.png)
+
+* **CAD-to-Photo match (on folded A4 paper rig):** `TOP IoU = 90.7% (0.65 mm)`, `SIDE IoU = 90.0% (0.63 mm)`, `FRONT IoU = 82.4% (1.22 mm)`.
 
 ---
 
@@ -111,6 +117,9 @@ corner-scan scan --top top.jpg --front front.jpg --side side.jpg --out scan_out 
 
 # Re-project one photo onto an elevated plane (e.g., Z = 15.0 mm) to eliminate parallax
 corner-scan slice --photo top.jpg --plane XY --offset 15.0 --out slice_out
+
+# Verify an exported CAD .stl model directly against the original scan photos
+corner-scan verify-cad --scan-dir scan_out --stl part.stl
 ```
 
 ### 3. MCP Server (`cornerScan`)
@@ -120,9 +129,10 @@ corner-scan install-mcp --client antigravity   # or claude-desktop, claude-code,
 ```
 Exposed MCP tools:
 * `generate_calibration_rig` — generate printable PDF + laser DXF/SVG
-* `scan_object_views` — full 3/6-view calibration, ortho-rectification, DXF/SVG/STL/JSON
+* `scan_object_views` — full 3/6-view Bundle Adjustment, ortho-rectification, auto-slices, CAD primitives, DXF/SVG/STL/JSON
 * `rectify_view_at_plane` — re-project any view onto a parallel plane at `offset_mm`
 * `measure_photo_points` — convert raw pixel `[x, y]` coordinates into 3D `(X, Y, Z)` mm
+* `verify_cad_overlay` — project an exported `.stl` onto all scan photos & measure IoU / edge error
 
 ### 4. AI Agent Skill (`cornerscan`)
 Install the portable skill [`skills/cornerscan/SKILL.md`](skills/cornerscan/SKILL.md):

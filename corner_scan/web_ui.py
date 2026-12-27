@@ -20,6 +20,7 @@ from .geometry import extract_view_features, render_annotated_ortho, segment_obj
 from .rig_generator import generate_laser_dxf, generate_laser_svg, generate_printable_pdf
 from .rig_spec import PlaneName, build_rig_spec
 from .scanner import scan_object
+from .verify_cad import verify_cad_against_scan
 
 _STATE_LOCK = threading.Lock()
 _LAST_SCAN: Dict[str, Any] = {}
@@ -151,6 +152,11 @@ HTML_PAGE = """<!doctype html>
     </div>
 
     <div class="downloads" id="downloads_box"></div>
+    <div class="slice-bar hidden" id="verify_bar">
+      <strong style="font-size:12px;">CAD→Photo Verify (.stl):</strong>
+      <input type="file" id="f_cad_stl" accept=".stl" style="flex:1;width:auto;">
+      <button class="btn green" style="width:auto;margin:0;padding:6px 12px;font-size:12px;" onclick="runVerifyCad()">Overlay STL</button>
+    </div>
     <button class="btn secondary hidden" id="btn_copy_prompt" onclick="copyAiPrompt()">Copy AI CAD Modeling Prompt</button>
     <pre id="json_out" class="hidden"></pre>
   </div>
@@ -250,6 +256,7 @@ function renderScanResult(data) {
   tabs.innerHTML = '';
   const imgs = [];
   if (data.blueprint_zoom_sheet_png) imgs.push(['Zoom Sheet', data.blueprint_zoom_sheet_png]);
+  if (data.blueprint_slices_sheet_png) imgs.push(['Auto Slices', data.blueprint_slices_sheet_png]);
   if (data.blueprint_sheet_png) imgs.push(['Full Sheet', data.blueprint_sheet_png]);
   for (const [vn, vi] of Object.entries(data.views)) {
     imgs.push([vn.toUpperCase(), vi.files.ortho_annotated_png]);
@@ -287,6 +294,7 @@ function renderScanResult(data) {
   }
 
   document.getElementById('slice_bar').classList.remove('hidden');
+  document.getElementById('verify_bar').classList.remove('hidden');
   document.getElementById('slice_offset').max = data.rig_size_mm;
   document.getElementById('btn_copy_prompt').classList.remove('hidden');
   const jo = document.getElementById('json_out');
@@ -316,6 +324,24 @@ async function runSlice() {
     st.textContent = `Slice ${view} @ ${offset} mm: bbox ${data.bbox_mm.width_mm} × ${data.bbox_mm.height_mm} mm`;
   } else {
     st.textContent = 'Slice error: ' + data.error;
+  }
+}
+
+async function runVerifyCad() {
+  const f = await readFileB64('f_cad_stl');
+  if (!f) { document.getElementById('scan_status').textContent = 'Select a .stl file first.'; return; }
+  const st = document.getElementById('scan_status');
+  st.textContent = 'Projecting CAD STL onto original photos...';
+  const resp = await fetch('/api/verify-cad', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ stl: f })
+  });
+  const data = await resp.json();
+  if (resp.ok) {
+    document.getElementById('preview_img').src = '/file?path=' + encodeURIComponent(data.cad_overlay_sheet_png) + '&t=' + Date.now();
+    st.textContent = `CAD Overlay: IoU=${(data.mean_silhouette_iou*100).toFixed(1)}%, MeanEdgeErr=${data.mean_edge_error_mm} mm`;
+  } else {
+    st.textContent = 'Verify error: ' + data.error;
   }
 }
 
@@ -470,6 +496,25 @@ class CornerScanHandler(BaseHTTPRequestHandler):
                 ann_p = out_dir / f"ui_slice_{view}_{offset:.1f}.png"
                 cv2.imwrite(str(ann_p), ann)
                 self._send_json({"annotated_png": str(ann_p), "bbox_mm": feat.bbox_mm})
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            return
+
+        if self.path == "/api/verify-cad":
+            try:
+                with _STATE_LOCK:
+                    out_dir = _LAST_SCAN.get("out_dir")
+                if not out_dir:
+                    self._send_json({"error": "Run a scan first."}, status=400)
+                    return
+                stl_obj = body.get("stl")
+                if not stl_obj:
+                    self._send_json({"error": "Missing stl file."}, status=400)
+                    return
+                stl_p = Path(out_dir) / Path(stl_obj["name"]).name
+                stl_p.write_bytes(base64.b64decode(stl_obj["data"]))
+                res = verify_cad_against_scan(out_dir, stl_p)
+                self._send_json(res)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=400)
             return

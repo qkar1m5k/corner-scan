@@ -29,6 +29,7 @@ from .geometry import (
 from .rig_generator import generate_all_rigs
 from .rig_spec import PlaneName
 from .scanner import scan_object
+from .verify_cad import verify_cad_against_scan
 
 mcp = FastMCP("cornerScan")
 
@@ -225,6 +226,26 @@ def measure_photo_points(
         indent=2,
         ensure_ascii=False,
     )
+
+
+@mcp.tool()
+def verify_cad_overlay(
+    scan_dir: str,
+    stl_path: str,
+    output_dir: Optional[str] = None,
+    translation_mm: Optional[List[float]] = None,
+) -> str:
+    """Project a built 3D CAD STL model back onto all original camera photos to verify contour/fit accuracy.
+
+    Args:
+        scan_dir: Output folder produced by `scan_object_views` (containing `scan_calibrations.json`).
+        stl_path: Path to the exported CAD `.stl` file (in mm, corner origin `(0, 0, 0)`).
+        output_dir: Optional output directory for overlay PNGs (defaults to `<scan_dir>/cad_verify`).
+        translation_mm: Optional `[dx, dy, dz]` offset in mm if the CAD model is shifted from `(0, 0, 0)`.
+    """
+    shift = tuple(float(v) for v in translation_mm[:3]) if translation_mm and len(translation_mm) >= 3 else (0.0, 0.0, 0.0)
+    res = verify_cad_against_scan(scan_dir=scan_dir, stl_path=stl_path, output_dir=output_dir, translation_mm=shift)
+    return json.dumps(res, indent=2, ensure_ascii=False)
 
 
 def main() -> None:
