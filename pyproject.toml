@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "corner-scan"
+version = "0.1.0"
+description = "Automated 3-wall calibration corner reverse-engineering toolkit, MCP server, and rig generator"
+requires-python = ">=3.11"
+dependencies = [
+    "opencv-python-headless>=4.9.0",
+    "numpy>=1.26.0",
+    "scipy>=1.11.0",
+    "ezdxf>=1.3.0",
+    "svgwrite>=1.4.3",
+    "reportlab>=4.1.0",
+    "pillow>=10.0.0",
+    "mcp>=1.0.0",
+]
+
+[project.scripts]
+corner-scan = "corner_scan.cli:main"
+corner-scan-mcp = "corner_scan.mcp_server:main"
+corner-scan-gui = "corner_scan.web_ui:launch_gui"
+
+[tool.setuptools.packages.find]
+include = ["corner_scan*"]
